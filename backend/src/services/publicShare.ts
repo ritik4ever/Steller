@@ -7,6 +7,9 @@ import { portfolioStorage } from './portfolioStorage.js'
  * both honour a revoked or expired share link.
  */
 
+export const PUBLIC_SHARE_CACHE_CONTROL = 'no-cache, must-revalidate'
+export const PUBLIC_SHARE_REVOKED_CACHE_CONTROL = 'no-store'
+
 export interface PublicShareView {
     portfolio: {
         id: string
@@ -22,14 +25,15 @@ export interface PublicShareView {
         address: string
     }
     sharedAt: string
-    expiresAt?: string
+    scope: 'read_only'
+    expiresAt: string | null
 }
 
 export type PublicShareLookup =
     | { status: 'ok'; view: PublicShareView }
     | { status: 'not_found' }
     | { status: 'revoked' }
-    | { status: 'expired' }
+    | { status: 'expired'; expiredAt: string }
 
 export interface PublicShareLookupOptions {
     nowMs?: number
@@ -43,6 +47,12 @@ interface PublicShareRecord {
     active: boolean
     createdAt: string
     expiresAt?: string
+}
+
+export interface PublicShareBoundaryResponse {
+    httpStatus: 200 | 404 | 410
+    cacheControl: string
+    lookup: PublicShareLookup
 }
 
 export function maskOwnerAddress(address: string): string {
@@ -67,10 +77,10 @@ export async function getPublicShareView(
     }
 
     if (share.expiresAt) {
-        const expMs = Date.parse(share.expiresAt)
+        const expiryMs = Date.parse(share.expiresAt)
         const nowMs = options.nowMs ?? Date.now()
-        if (!Number.isNaN(expMs) && expMs <= nowMs) {
-            return { status: 'expired' }
+        if (Number.isFinite(expiryMs) && expiryMs <= nowMs) {
+            return { status: 'expired', expiredAt: share.expiresAt }
         }
     }
 
@@ -91,7 +101,40 @@ export async function getPublicShareView(
             },
             owner: { address: maskOwnerAddress(share.userAddress) },
             sharedAt: share.createdAt,
-            ...(share.expiresAt ? { expiresAt: share.expiresAt } : {}),
+            scope: 'read_only',
+            expiresAt: share.expiresAt ?? null,
         },
+    }
+}
+
+/**
+ * Canonical boundary response for public share token lookups. Always validates
+ * live revocation and expiry state from storage (plus optional revocation-store
+ * checks) and pairs the result with cache-control headers that prevent caches
+ * from serving a revoked or expired share URL.
+ */
+export async function resolvePublicShareBoundaryResponse(
+    hash: string,
+    options: PublicShareLookupOptions = {},
+): Promise<PublicShareBoundaryResponse> {
+    const lookup = await getPublicShareView(hash, options)
+    if (lookup.status === 'revoked' || lookup.status === 'expired') {
+        return {
+            httpStatus: 410,
+            cacheControl: PUBLIC_SHARE_REVOKED_CACHE_CONTROL,
+            lookup,
+        }
+    }
+    if (lookup.status === 'not_found') {
+        return {
+            httpStatus: 404,
+            cacheControl: PUBLIC_SHARE_REVOKED_CACHE_CONTROL,
+            lookup,
+        }
+    }
+    return {
+        httpStatus: 200,
+        cacheControl: PUBLIC_SHARE_CACHE_CONTROL,
+        lookup,
     }
 }
