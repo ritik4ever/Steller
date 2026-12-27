@@ -1,16 +1,27 @@
-import jwt from 'jsonwebtoken';
-import { createHash } from 'node:crypto';
+import jwt from "jsonwebtoken";
+import { createHash } from "node:crypto";
 import {
-  findRefreshToken, deleteRefreshTokenById, deleteAllRefreshTokensForUser,
-  generateRefreshTokenFamilyId, getRefreshTokenFamily, revokeRefreshTokenFamily,
-  createRefreshTokenFamily, recordRotatedRefreshToken, findRotatedRefreshToken,
-} from '../db/refreshTokenDb.js';
-import { logger } from '../utils/logger.js';
-import { recordAuthSecurityEvent } from '../observability/metrics.js';
-import { tokenRevocationService } from './tokenRevocation.js';
-import { getAuthConfig, getJwtSecret, issueTokens, recordAuthAuditEvent } from './tokenService.js';
-import type { TokenPayload, AuthTokens } from './tokenService.js';
-import type { RefreshTokenMetadata } from '../types/index.js';
+  findRefreshToken,
+  deleteRefreshTokenById,
+  deleteAllRefreshTokensForUser,
+  generateRefreshTokenFamilyId,
+  getRefreshTokenFamily,
+  revokeRefreshTokenFamily,
+  createRefreshTokenFamily,
+  recordRotatedRefreshToken,
+  findRotatedRefreshToken,
+} from "../db/refreshTokenDb.js";
+import { logger } from "../utils/logger.js";
+import { recordAuthSecurityEvent } from "../observability/metrics.js";
+import { tokenRevocationService } from "./tokenRevocation.js";
+import {
+  getAuthConfig,
+  getJwtSecret,
+  issueTokens,
+  recordAuthAuditEvent,
+} from "./tokenService.js";
+import type { TokenPayload, AuthTokens } from "./tokenService.js";
+import type { RefreshTokenMetadata } from "../types/index.js";
 
 export type RefreshTokenRotationOutcome =
   | {
@@ -81,7 +92,7 @@ async function serializeRefreshByTokenHash<T>(
  */
 export async function rotateRefreshToken(
   refreshToken: string,
-
+): Promise<RotateRefreshTokenResult> {
   const tokenHash = createHash('sha256').update(refreshToken).digest('hex');
 
   return serializeRefreshByTokenHash(tokenHash, async () => {
@@ -90,7 +101,44 @@ export async function rotateRefreshToken(
       return handleRefreshTokenReuse(refreshToken, tokenHash);
     }
 
+    if (row.family_id) {
+      const family = await getRefreshTokenFamily(row.family_id);
+      if (family?.revoked) {
+        await deleteRefreshTokenById(row.id).catch(() => {});
+        await tokenRevocationService.revokeAllForUser(row.user_address);
+        logger.warn('Refresh attempted with a token from a revoked family', {
+          userAddress: row.user_address,
+          familyId: row.family_id,
+        });
+        return {
+          status: 'revoked',
+          reason: 'family_revoked',
+          familyId: row.family_id,
+          userAddress: row.user_address,
+        };
+      }
+    }
 
+    const secret = getJwtSecret();
+    let remainingTtlSec = getAuthConfig().refreshExpirySec;
+    try {
+      const decoded = jwt.verify(refreshToken, secret) as TokenPayload & {
+        jti?: string;
+      };
+      if (decoded.type !== 'refresh') {
+        await deleteRefreshTokenById(row.id).catch(() => {});
+        return { status: 'invalid', reason: 'invalid_token_type' };
+      }
+      if (decoded.exp) {
+        remainingTtlSec = Math.max(0, decoded.exp - Math.floor(Date.now() / 1000));
+      }
+    } catch {
+      await deleteRefreshTokenById(row.id).catch(() => {});
+      return { status: 'invalid', reason: 'verification_failed' };
+    }
+
+    const familyId = row.family_id ?? generateRefreshTokenFamilyId();
+    const generation = (row.generation ?? 0) + 1;
 
     // Tokens minted before this feature have no family; adopt them into one so the
     // very next rotation is protected.
@@ -98,16 +146,26 @@ export async function rotateRefreshToken(
       await createRefreshTokenFamily(familyId, row.user_address);
     }
 
-
+    await tokenRevocationService.addRevokedToken(tokenHash, remainingTtlSec);
+    await recordRotatedRefreshToken(
+      refreshToken,
+      familyId,
+      row.generation ?? 0,
+      row.expires_at,
+    );
+    await deleteRefreshTokenById(row.id);
 
     const metadata: RefreshTokenMetadata = {
       ...(row.metadata || {}),
       lastUsedAt: new Date().toISOString(),
     };
-    const result = await issueTokens(row.user_address, metadata, { familyId, generation });
+    const result = await issueTokens(row.user_address, metadata, {
+      familyId,
+      generation,
+    });
 
     recordAuthAuditEvent({
-      action: "refresh",
+      action: 'refresh',
       userAddress: row.user_address,
       timestamp: new Date().toISOString(),
       sessionId: undefined,
@@ -132,21 +190,20 @@ export async function refreshTokens(
   return outcome.status === 'rotated' ? outcome.tokens : null;
 }
 
-/**
- * Reuse detection. The rotated-out index is authoritative and works without
- * Redis; the revocation service is still consulted so tokens revoked by other
- * paths (logout-all) keep their previous behaviour.
- */
 async function handleRefreshTokenReuse(
   refreshToken: string,
   tokenHash: string,
 ): Promise<RefreshTokenRotationOutcome> {
   const rotated = await findRotatedRefreshToken(refreshToken);
 
-  if (rotated) {
+    if (rotated) {
     const family = await getRefreshTokenFamily(rotated.family_id);
     const userAddress = family?.user_address ?? verifyRefreshSubject(refreshToken) ?? 'unknown';
     const revokedCount = await revokeRefreshTokenFamily(rotated.family_id, 'reused_rotated_token');
+
+    if (userAddress !== 'unknown') {
+      await tokenRevocationService.revokeAllForUser(userAddress);
+    }
 
     recordAuthAuditEvent({
       action: 'revocation',
@@ -160,7 +217,7 @@ async function handleRefreshTokenReuse(
       },
     });
     recordAuthSecurityEvent('suspicious_login');
-    logger.warn('Reused rotated refresh token detected — token family revoked', {
+    logger.warn('Reused rotated refresh token detected — token family and active sessions revoked', {
       userAddress,
       familyId: rotated.family_id,
       replayedGeneration: rotated.generation,
@@ -175,7 +232,6 @@ async function handleRefreshTokenReuse(
     };
   }
 
-  // No rotation record — fall back to the revocation list (e.g. logout-all).
   const revoked = await tokenRevocationService.isRevoked(tokenHash);
   if (!revoked) return { status: 'invalid', code: 'INVALID_REFRESH_TOKEN' };
 
@@ -190,10 +246,10 @@ async function handleRefreshTokenReuse(
   await deleteAllRefreshTokensForUser(userAddress);
   await tokenRevocationService.revokeAllForUser(userAddress);
   recordAuthAuditEvent({
-    action: 'revocation',
+    action: "revocation",
     userAddress,
     timestamp: new Date().toISOString(),
-    details: { reason: 'reused_revoked_token' },
+    details: { reason: "reused_revoked_token" },
   });
   logger.warn('Reused revoked refresh token detected — all sessions revoked', { userAddress });
   return {
