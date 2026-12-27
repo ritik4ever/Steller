@@ -212,6 +212,9 @@ export async function logout(
   if (refreshToken) {
     const row = await findRefreshToken(refreshToken);
     if (row) {
+      if (address && row.user_address !== address) {
+        return false;
+      }
       const refreshHash = row.token_hash || hashTokenForRevocation(refreshToken);
       const ttlSec = Math.max(
         1,
