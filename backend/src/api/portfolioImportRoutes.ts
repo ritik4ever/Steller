@@ -6,6 +6,10 @@ import { logger } from '../utils/logger.js'
 import { ok, fail } from '../utils/apiResponse.js'
 import { buildAllocationsFromAnyPayload } from '../services/portfolioImportService.js'
 import { failValidation, redactCorrelationId } from './bulkImportValidation.js'
+import { requireJwtWhenEnabled } from '../middleware/requireJwt.js'
+
+import { failValidation } from './bulkImportValidation.js'
+
 
 const stellarService = new StellarService()
 
@@ -23,10 +27,24 @@ function resolveRedactedCorrelationId(req: Request, res: Response): string {
 }
 
 // POST /api/v1/portfolio/import
-portfolioImportRouter.post('/', async (req: Request, res: Response) => {
-  const correlationId = resolveRedactedCorrelationId(req, res)
-
+// Accepts JSON or CSV.
+// JSON examples:
+//   { "allocations": [ { "asset": "USDC", "allocation_pct": 50 }, ... ] }
+//   [ { "asset": "USDC", "allocation_pct": 50 }, ... ]
+//
+// CSV examples (headers required):
+//   asset,allocation_pct\nUSDC,50\nXLM,50
+portfolioImportRouter.post('/', requireJwtWhenEnabled, async (req: Request, res: Response) => {
   try {
+    // Enforce account authority before processing or mutating any portfolio state.
+    const authenticatedAddress = req.user?.address
+    const bodyUserAddress = typeof req.body?.userAddress === 'string' ? req.body.userAddress.trim() : undefined
+    const correlationId = resolveRedactedCorrelationId(req, res)
+    if (authenticatedAddress && bodyUserAddress && bodyUserAddress !== authenticatedAddress) {
+      return fail(res, 403, 'FORBIDDEN', 'You can only import portfolios for your own account')
+    }
+
+    // Determine content-type + body type.
     const contentType = (req.headers['content-type'] ?? '').toString()
 
     const { allocations, validationError } = await buildAllocationsFromAnyPayload({
@@ -43,8 +61,13 @@ portfolioImportRouter.post('/', async (req: Request, res: Response) => {
       return fail(res, 400, 'VALIDATION_ERROR', 'Invalid import payload', { correlationId })
     }
 
-    const userAddress = (req.user as any)?.address ?? (req.body?.userAddress as string | undefined)
-    if (!userAddress || typeof userAddress !== 'string' || userAddress.trim().length === 0) {
+    const parsedAllocations = allocations
+
+    // Create new portfolio.
+    // Task spec: endpoint creates a new portfolio from imported allocations.
+    // For threshold/slippage/strategy, reuse existing createPortfolio defaults.
+    const userAddress = authenticatedAddress ?? bodyUserAddress
+    if (!userAddress || typeof userAddress !== 'string' || userAddress.length === 0) {
       return fail(res, 400, 'VALIDATION_ERROR', 'userAddress is required', { correlationId })
     }
 
@@ -56,7 +79,7 @@ portfolioImportRouter.post('/', async (req: Request, res: Response) => {
         : {}
     const threshold = Number(req.body?.threshold ?? 5)
 
-    const portfolioId = await stellarService.createPortfolio(
+        const portfolioId = await stellarService.createPortfolio(
       userAddress,
       allocations,
       Number.isFinite(threshold) ? threshold : 5,
@@ -78,6 +101,7 @@ portfolioImportRouter.post('/', async (req: Request, res: Response) => {
         portfolioId,
         status: 'created',
         correlationId,
+        allocations,
         acceptedAllocations: allocations,
       },
       { status: 201 },

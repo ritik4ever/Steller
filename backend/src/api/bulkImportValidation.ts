@@ -18,6 +18,7 @@ export function failValidation(
 ) {
   const safeCorrelationId = redactCorrelationId(correlationId)
   return res.status(400).json({
+    success: false,
     error: 'VALIDATION_ERROR',
     message: err.message,
     code: err.code,
